@@ -293,6 +293,42 @@ def append_section(path: str, section_title: str, content: str) -> dict:
         return {"ok": False, "error": str(e)}
 
 
+@mcp.tool()
+def format_note(path: str, dry_run: bool = True) -> dict:
+    """Auto-fix a note's frontmatter to pass schema validation.
+
+    Fixes missing title (from filename), created (from mtime), updated,
+    type (mapped from non-standard values), H1, and adds a [[wikilink]]
+    if missing. Does NOT fix over-150-line or invalid tags.
+
+    Args:
+        path: relative path to note (e.g. 'Knowledge/my-note.md')
+        dry_run: if True, return what would change without writing (default True)
+    """
+    result = wiki_writer.format_note(vault_dir=WIKI_PATH, path=path, dry_run=dry_run)
+    if not dry_run and result.get("written"):
+        with _lock:
+            wiki_index.reindex(_get_conn(), full=False)
+    return result
+
+
+@mcp.tool()
+def format_vault(dry_run: bool = True) -> dict:
+    """Scan entire vault and auto-fix notes that fail schema validation.
+
+    Returns summary of clean/fixed/unfixable notes. Set dry_run=false
+    to apply fixes. Safe: only touches frontmatter + adds missing H1/wikilinks.
+
+    Args:
+        dry_run: if True, report only without writing (default True)
+    """
+    result = wiki_writer.format_vault(vault_dir=WIKI_PATH, dry_run=dry_run)
+    if not dry_run:
+        with _lock:
+            wiki_index.reindex(_get_conn(), full=True)
+    return result
+
+
 if __name__ == "__main__":
     # Initial index build
     with _lock:

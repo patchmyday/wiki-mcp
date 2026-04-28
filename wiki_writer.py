@@ -78,13 +78,13 @@ def load_taxonomy(vault_dir: str) -> set[str]:
         if not in_section:
             continue
         # Parse bullet lines
-        m = re.match(r"^[-*+]\s+(?:\*\*[^*]+\*\*:|\w[^:]*:)?\s*(.+)$", stripped)
+        m = re.match(r"^[-*+]\s+(?:\*\*[^*]+?:?\*\*:?|\w[^:]*:)?\s*(.+)$", stripped)
         if m:
             payload = m.group(1)
             # Strip leading category label like "Infrastructure: " if not caught above
             for tok in re.split(r"[,;|]", payload):
                 tok = tok.strip().strip("`").lstrip("#").lower()
-                if tok and re.match(r"^[a-z][a-z0-9-]*$", tok):
+                if tok and re.match(r"^[a-z0-9][a-z0-9._-]*$", tok):
                     tags.add(tok)
 
     if not tags:
@@ -92,6 +92,34 @@ def load_taxonomy(vault_dir: str) -> set[str]:
 
     _TAX_CACHE[vault_dir] = (mtime, tags)
     return tags
+
+
+# Map non-standard type values → valid VALID_TYPES
+TYPE_MAP = {
+    "pattern": "concept",
+    "debug": "runbook",
+    "plan": "decision",
+    "guide": "runbook",
+    "discovery": "concept",
+    "reference": "entity",
+    "gotcha": "concept",
+    "feature": "concept",
+    "architecture": "concept",
+    "index": "entity",
+    "summary": "concept",
+    "deployment": "runbook",
+    "research": "query",
+    "note": "journal",
+    "log": "journal",
+    "work-log": "journal",
+}
+
+# Filename prefix patterns to strip when inferring title
+_TITLE_PREFIX_RE = re.compile(
+    r"^(?:Pattern|Gotcha|Decision|Debug|Plan|Guide|Discovery|Reference|"
+    r"Feature|Architecture|Index|Summary|Deployment|Runbook|EOD)\s*[-–—]\s*",
+    re.IGNORECASE,
+)
 
 
 class WriteError(Exception):
@@ -293,7 +321,7 @@ def lint(body: str, *, vault_dir: str | None = None,
     if isinstance(tags, str):
         tags = [tags]
     for t in tags:
-        t_clean = t.strip().lstrip("#")
+        t_clean = t.strip().lstrip("#").lower()
         if t_clean and t_clean not in tax:
             errors.append(f"tag '{t_clean}' not in taxonomy — add to SCHEMA.md first")
 
@@ -480,4 +508,328 @@ def append_section(
 
     target.write_text(full, encoding="utf-8")
     return {"path": path, "appended_lines": new_section.count("\n"), "errors": []}
+
+
+# ---------------------------------------------------------------------------
+# Robust frontmatter parser — handles YAML list syntax (indented `- item`)
+# ---------------------------------------------------------------------------
+
+def _parse_frontmatter_full(text: str) -> tuple[dict, str, str]:
+    """Parse frontmatter handling both inline and multi-line YAML lists.
+
+    Returns (fm_dict, body_after_fm, raw_fm_block).
+    The raw_fm_block includes the --- delimiters.
+    """
+    if not text.startswith("---"):
+        return {}, text, ""
+
+    # Find the closing ---
+    end = text.find("\n---", 3)
+    if end == -1:
+        return {}, text, ""
+
+    raw_block = text[: end + 4]  # includes both --- lines
+    fm_text = text[4:end]  # content between ---
+    body = text[end + 4:].lstrip("\n")
+
+    fm: dict = {}
+    current_key = None
+    current_list: list | None = None
+
+    for line in fm_text.splitlines():
+        # Indented list item under a key
+        if line.startswith("  - ") or line.startswith("  -\t") or line.startswith("\t- "):
+            val = line.strip().lstrip("- ").strip()
+            if current_key and current_list is not None:
+                if val:
+                    current_list.append(val)
+            continue
+
+        # New key: value line
+        if ":" in line and not line.startswith(" ") and not line.startswith("\t"):
+            # Flush previous list
+            if current_key and current_list is not None:
+                fm[current_key] = current_list
+
+            k, _, v = line.partition(":")
+            k = k.strip()
+            v = v.strip()
+
+            # Strip surrounding quotes
+            if v and v[0] in ("'", '"') and v[-1] == v[0]:
+                v = v[1:-1]
+
+            if not v:
+                # Might be a multi-line list
+                current_key = k
+                current_list = []
+            elif v.startswith("[") and v.endswith("]"):
+                fm[k] = [x.strip().strip("'\"") for x in v[1:-1].split(",") if x.strip()]
+                current_key = None
+                current_list = None
+            else:
+                fm[k] = v
+                current_key = None
+                current_list = None
+
+    # Flush last list
+    if current_key and current_list is not None:
+        fm[current_key] = current_list
+
+    return fm, body, raw_block
+
+
+def _render_frontmatter_full(fm: dict) -> str:
+    """Render frontmatter preserving list format for tags/sources."""
+    lines = ["---"]
+    # Ordered keys: important ones first, then rest
+    priority = ["title", "created", "updated", "type", "tags", "sources"]
+    seen = set()
+    for k in priority:
+        if k not in fm:
+            continue
+        seen.add(k)
+        v = fm[k]
+        if isinstance(v, list):
+            lines.append(f"{k}: [{', '.join(str(x) for x in v)}]")
+        else:
+            lines.append(f"{k}: {v}")
+    # Remaining keys
+    for k, v in fm.items():
+        if k in seen:
+            continue
+        if isinstance(v, list):
+            lines.append(f"{k}: [{', '.join(str(x) for x in v)}]")
+        else:
+            lines.append(f"{k}: {v}")
+    lines.append("---")
+    return "\n".join(lines) + "\n"
+
+
+def _infer_title_from_filename(filepath: Path) -> str:
+    """Derive a human title from filename: strip .md, replace hyphens, title-case."""
+    name = filepath.stem
+    # Strip common prefixes like "Pattern - ", "Gotcha - "
+    name = _TITLE_PREFIX_RE.sub("", name)
+    # Replace hyphens/underscores with spaces
+    name = name.replace("-", " ").replace("_", " ")
+    # Clean up multiple spaces
+    name = re.sub(r"\s+", " ", name).strip()
+    return name
+
+
+def _infer_type_from_filename(filepath: Path) -> str:
+    """Try to infer note type from filename prefix."""
+    stem = filepath.stem.lower()
+    for prefix, mapped in [
+        ("pattern", "concept"), ("gotcha", "concept"), ("debug", "runbook"),
+        ("plan", "decision"), ("guide", "runbook"), ("discovery", "concept"),
+        ("reference", "entity"), ("runbook", "runbook"), ("decision", "decision"),
+        ("architecture", "concept"), ("feature", "concept"), ("eod", "journal"),
+        ("index", "entity"), ("summary", "concept"), ("deployment", "runbook"),
+    ]:
+        if stem.startswith(prefix):
+            return mapped
+    return "concept"  # safe default
+
+
+def _map_type(raw_type: str) -> str:
+    """Map a non-standard type to a valid one, or return as-is if already valid."""
+    if raw_type in VALID_TYPES:
+        return raw_type
+    return TYPE_MAP.get(raw_type.lower(), "concept")
+
+
+def _infer_folder_index_link(filepath: Path, vault_dir: str) -> str:
+    """Infer a reasonable [[wikilink]] for a note based on its folder."""
+    rel = filepath.relative_to(vault_dir)
+    parts = rel.parts
+    if len(parts) > 1:
+        # Link to folder name as a concept
+        folder_name = parts[-2].replace("-", " ").replace("_", " ")
+        return f"[[{folder_name}]]"
+    return "[[Index]]"
+
+
+def format_note(
+    *,
+    vault_dir: str,
+    path: str,
+    dry_run: bool = True,
+) -> dict:
+    """Auto-fix a note's frontmatter to pass schema validation.
+
+    Fixes:
+      • missing title → inferred from filename
+      • missing created → inferred from file mtime
+      • missing updated → set to today
+      • invalid/missing type → mapped from existing value or inferred from filename
+      • missing H1 → added from title
+      • missing [[wikilink]] → adds Related section with folder-based link
+
+    Does NOT fix:
+      • over 150 lines (requires human splitting)
+      • invalid tags (would need taxonomy knowledge of intent)
+
+    Args:
+        vault_dir: absolute path to vault root
+        path: relative path to note under vault
+        dry_run: if True, return changes without writing (default True)
+
+    Returns:
+        dict with: ok, path, changes (list of what was fixed), errors_before,
+        errors_after, dry_run flag
+    """
+    vault = Path(vault_dir)
+    target = vault / path
+    if not target.is_file():
+        return {"ok": False, "error": f"not found: {path}"}
+
+    text = target.read_text(encoding="utf-8")
+    fm, body, raw_block = _parse_frontmatter_full(text)
+    changes: list[str] = []
+    today = date.today().isoformat()
+
+    # --- Pre-lint ---
+    errors_before = lint(text, vault_dir=vault_dir)
+
+    # --- Fix: title ---
+    if not fm.get("title"):
+        fm["title"] = _infer_title_from_filename(target)
+        changes.append(f"title: inferred → '{fm['title']}'")
+
+    # --- Fix: created ---
+    if not fm.get("created"):
+        mtime = target.stat().st_mtime
+        from datetime import datetime
+        fm["created"] = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d")
+        changes.append(f"created: from mtime → {fm['created']}")
+    else:
+        # Normalize ISO datetime to just date
+        raw = str(fm["created"]).strip("'\"")
+        m = re.match(r"(\d{4}-\d{2}-\d{2})", raw)
+        if m and raw != m.group(1):
+            fm["created"] = m.group(1)
+            changes.append(f"created: normalized → {fm['created']}")
+
+    # --- Fix: updated ---
+    if not fm.get("updated"):
+        fm["updated"] = today
+        changes.append(f"updated: set → {today}")
+    else:
+        raw = str(fm["updated"]).strip("'\"")
+        m = re.match(r"(\d{4}-\d{2}-\d{2})", raw)
+        if m and raw != m.group(1):
+            fm["updated"] = m.group(1)
+            changes.append(f"updated: normalized → {fm['updated']}")
+
+    # --- Fix: type ---
+    raw_type = fm.get("type", "")
+    if not raw_type:
+        fm["type"] = _infer_type_from_filename(target)
+        changes.append(f"type: inferred from filename → '{fm['type']}'")
+    elif raw_type not in VALID_TYPES:
+        fm["type"] = _map_type(raw_type)
+        changes.append(f"type: '{raw_type}' → '{fm['type']}'")
+
+    # --- Fix: tags (ensure it's a list, keep existing) ---
+    tags = fm.get("tags", [])
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.split(",") if t.strip()]
+        fm["tags"] = tags
+        changes.append("tags: converted string → list")
+    if not tags:
+        fm["tags"] = []
+        changes.append("tags: set to empty list (add tags manually)")
+
+    # --- Fix: H1 ---
+    if not re.search(r"^# .+", body, re.MULTILINE):
+        body = f"# {fm['title']}\n\n{body.lstrip()}"
+        changes.append("H1: added from title")
+
+    # --- Fix: wikilink ---
+    if not WIKILINK_RE.search(body):
+        link = _infer_folder_index_link(target, vault_dir)
+        body = body.rstrip() + f"\n\n## Related\n{link}\n"
+        changes.append(f"wikilink: added Related section with {link}")
+
+    # --- Rebuild ---
+    new_text = _render_frontmatter_full(fm) + "\n" + body.rstrip() + "\n"
+    errors_after = lint(new_text, vault_dir=vault_dir)
+
+    result = {
+        "ok": True,
+        "path": path,
+        "dry_run": dry_run,
+        "changes": changes,
+        "errors_before": len(errors_before),
+        "errors_after": len(errors_after),
+        "remaining_errors": errors_after,
+    }
+
+    if not dry_run and changes:
+        target.write_text(new_text, encoding="utf-8")
+        result["written"] = True
+    else:
+        result["written"] = False
+
+    return result
+
+
+def format_vault(
+    *,
+    vault_dir: str,
+    dry_run: bool = True,
+) -> dict:
+    """Scan entire vault and auto-fix notes that fail schema.
+
+    Args:
+        vault_dir: absolute path to vault root
+        dry_run: if True, report only (default True)
+
+    Returns:
+        dict with: total, clean, fixed, unfixable, details (per-note summaries)
+    """
+    vault = Path(vault_dir)
+    total = 0
+    already_clean = 0
+    fixed = 0
+    unfixable_list: list[dict] = []
+    fixed_list: list[dict] = []
+
+    for md in sorted(vault.rglob("*.md")):
+        if md.name == "SCHEMA.md":
+            continue
+        rel = str(md.relative_to(vault))
+        total += 1
+
+        text = md.read_text(encoding="utf-8")
+        errors = lint(text, vault_dir=vault_dir)
+        if not errors:
+            already_clean += 1
+            continue
+
+        result = format_note(vault_dir=vault_dir, path=rel, dry_run=dry_run)
+        if result.get("errors_after"):
+            unfixable_list.append({
+                "path": rel,
+                "remaining": result["remaining_errors"],
+                "changes_applied": result.get("changes", []),
+            })
+        else:
+            fixed += 1
+            fixed_list.append({
+                "path": rel,
+                "changes": result.get("changes", []),
+            })
+
+    return {
+        "total": total,
+        "already_clean": already_clean,
+        "fixed": fixed,
+        "unfixable": len(unfixable_list),
+        "dry_run": dry_run,
+        "fixed_notes": fixed_list[:20],  # cap output
+        "unfixable_notes": unfixable_list[:20],
+    }
 
