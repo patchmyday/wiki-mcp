@@ -81,9 +81,9 @@ wiki-mcp/
 
 ---
 
-## 12 tools at a glance
+## 19 tools at a glance
 
-### 🔍 Read (6)
+### 🔍 Read (9)
 | Tool | Description |
 |------|-------------|
 | `search(query, limit=5)` | BM25-ranked snippets, 24-word context |
@@ -92,20 +92,27 @@ wiki-mcp/
 | `list_tags()` | All `#tags` in vault w/ counts |
 | `taxonomy()` | Valid tags + types from `SCHEMA.md` |
 | `stats()` | Note count, db size, index health |
+| `stubs(limit=20)` | Knowledge gaps — wikilinks to non-existent notes |
+| `recent(days=7, limit=20)` | Recently modified notes |
+| `orphans(limit=30)` | Notes with zero incoming links |
 
 ### ✍️ Write (5) — schema-enforced
 | Tool | Description |
 |------|-------------|
 | `frontmatter_template(type)` | Starter skeleton per note type |
 | `lint_note(body)` | Validate against schema, no write |
-| `write_note(folder, title, body, type, tags, ...)` | Create new note |
+| `write_note(folder, title, body, type, tags, ...)` | Create new note (auto-sets `author` from `WIKI_AUTHOR`) |
 | `update_note(path, body?, add_tags?)` | Patch existing |
 | `append_section(path, section_title, content)` | Append `## section` |
 
-### ⚙️ Admin (1)
+### 🔧 Maintenance (5)
 | Tool | Description |
 |------|-------------|
-| `reindex(full=false)` | Rebuild index — incremental by default |
+| `format_note(path, dry_run=true)` | Auto-fix frontmatter (title, type, dates, H1, wikilinks) |
+| `format_vault(dry_run=true)` | Bulk scan + fix all notes |
+| `suggest_split(path)` | Propose split points for oversized (>150 line) notes |
+| `health()` | Team dashboard: compliance %, type distribution, author coverage, tag drift |
+| `reindex(full=false)` | Rebuild FTS index — incremental by default |
 
 Full per-tool reference w/ examples → see [USAGE.md](USAGE.md).
 
@@ -148,6 +155,51 @@ A `SCHEMA.md` at vault root defines your tag taxonomy. Edit it once; new tags ar
 - ✅ H1 present at top
 
 Lint catches all of these before write — agent self-corrects without you babysitting.
+
+---
+
+## Team Deployment
+
+wiki-mcp is designed to scale from personal vault to shared team knowledge base.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `WIKI_DIR` | `/tmp/wiki` | Path to markdown vault |
+| `WIKI_INDEX_DB` | `./wiki.db` | SQLite FTS5 index location |
+| `WIKI_AUTHOR` | *(empty)* | Auto-set `author:` field on new notes (e.g. your username) |
+| `WIKI_TRANSPORT` | `stdio` | `stdio` for local, `http` for team server |
+| `WIKI_PORT` | `8787` | HTTP port when `WIKI_TRANSPORT=http` |
+
+### Shared wiki server (HTTP transport)
+```bash
+# Start a team wiki server
+WIKI_DIR=/shared/team-wiki \
+WIKI_INDEX_DB=/shared/wiki.db \
+WIKI_TRANSPORT=http \
+WIKI_PORT=8787 \
+python3 server.py
+```
+
+Then each team member connects via their client's MCP config:
+```json
+{
+  "mcpServers": {
+    "wiki": {
+      "type": "http",
+      "url": "http://wiki-server:8787/mcp"
+    }
+  }
+}
+```
+
+### Team quality monitoring
+Run `health()` in your agent to get a team dashboard:
+- Schema compliance % across all notes
+- Author contribution breakdown
+- Tag drift (used tags not in taxonomy)
+- Oversized notes needing splits
 
 ---
 
@@ -198,12 +250,21 @@ No cloud. No daemon. No keys. Just a local subprocess your AI talks to.
 
 ## Roadmap
 
+- [x] `recent(days=7)` tool — surface fresh notes
+- [x] HTTP transport variant for team deployments
+- [x] `stubs()` — knowledge gap detection via orphan wikilinks
+- [x] `health()` — team dashboard with compliance metrics
+- [x] `format_note/vault` — auto-fix frontmatter at scale
+- [x] `suggest_split()` — oversized note split proposals
+- [x] `WIKI_AUTHOR` — team attribution on writes
+- [x] `setup.sh` — cross-platform auto-installer
 - [ ] Tag/folder filter for `search`
 - [ ] Optional vector reranking (Qwen3-0.6B local)
-- [ ] `recent(days=7)` tool — surface fresh notes
 - [ ] `mcp-atlassian` composition example (JIRA + Confluence)
-- [ ] HTTP transport variant for team deployments
 - [ ] Token-budgeted result trimming
+- [ ] Multi-vault federation (shared taxonomy, per-team vaults)
+- [ ] Activity feed SSE endpoint for team dashboards
+- [ ] Git-backed audit log (who changed what, when)
 
 ---
 

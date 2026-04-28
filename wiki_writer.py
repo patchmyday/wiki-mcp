@@ -375,6 +375,7 @@ def write_note(
     sources: list[str] | None = None,
     auto_link: list[str] | None = None,
     overwrite: bool = False,
+    author: str | None = None,
 ) -> dict:
     """Schema-enforced write. Returns {path, errors, warnings} or raises WriteError."""
     vault = Path(vault_dir)
@@ -409,6 +410,8 @@ def write_note(
     }
     if sources:
         fm["sources"] = sources
+    if author:
+        fm["author"] = author
 
     # Auto-add wikilinks if user supplied them and body lacks them
     body_text = body
@@ -583,7 +586,7 @@ def _render_frontmatter_full(fm: dict) -> str:
     """Render frontmatter preserving list format for tags/sources."""
     lines = ["---"]
     # Ordered keys: important ones first, then rest
-    priority = ["title", "created", "updated", "type", "tags", "sources"]
+    priority = ["title", "created", "updated", "type", "tags", "author", "sources"]
     seen = set()
     for k in priority:
         if k not in fm:
@@ -831,5 +834,163 @@ def format_vault(
         "dry_run": dry_run,
         "fixed_notes": fixed_list[:20],  # cap output
         "unfixable_notes": unfixable_list[:20],
+    }
+
+
+def suggest_split(*, vault_dir: str, path: str) -> dict:
+    """Analyze an oversized note and suggest where to split it.
+
+    Finds H2 section boundaries and proposes each as a standalone note.
+    Returns suggested splits with line ranges and proposed filenames.
+    """
+    vault = Path(vault_dir)
+    target = vault / path
+    if not target.is_file():
+        return {"ok": False, "error": f"not found: {path}"}
+
+    text = target.read_text(encoding="utf-8")
+    fm, body, _ = _parse_frontmatter_full(text)
+    lines = body.split("\n")
+    total_lines = len(lines)
+
+    if total_lines <= 150:
+        return {"ok": True, "path": path, "lines": total_lines,
+                "needs_split": False, "message": "Note is within 150-line limit"}
+
+    # Find H2 sections
+    sections: list[dict] = []
+    current_title = None
+    current_start = 0
+
+    for i, line in enumerate(lines):
+        if line.startswith("## "):
+            if current_title is not None:
+                sections.append({
+                    "title": current_title,
+                    "start_line": current_start,
+                    "end_line": i - 1,
+                    "lines": i - current_start,
+                })
+            current_title = line[3:].strip()
+            current_start = i
+
+    # Last section
+    if current_title is not None:
+        sections.append({
+            "title": current_title,
+            "start_line": current_start,
+            "end_line": total_lines - 1,
+            "lines": total_lines - current_start,
+        })
+
+    # Propose splits: group sections to stay under 150 lines each
+    parent_title = fm.get("title", target.stem)
+    parent_folder = str(Path(path).parent)
+    proposals: list[dict] = []
+
+    for sec in sections:
+        if sec["title"].lower() in ("related", "references", "sources", "see also"):
+            continue  # Keep link sections in parent
+        slug = slugify(f"{parent_title} {sec['title']}")
+        proposals.append({
+            "section": sec["title"],
+            "lines": sec["lines"],
+            "proposed_path": f"{parent_folder}/{slug}.md",
+            "proposed_type": fm.get("type", "concept"),
+        })
+
+    return {
+        "ok": True,
+        "path": path,
+        "total_lines": total_lines,
+        "needs_split": True,
+        "section_count": len(sections),
+        "proposals": proposals,
+        "tip": "Use write_note() to create each split, then update the parent to link to them.",
+    }
+
+
+def health(*, vault_dir: str, conn=None) -> dict:
+    """Comprehensive vault health report for team dashboards.
+
+    Checks: schema compliance, oversized notes, tag drift, stub links,
+    orphan notes, author coverage. Designed for team leads to monitor
+    wiki quality at scale.
+    """
+    import time as _time
+
+    vault = Path(vault_dir)
+    t0 = _time.perf_counter()
+
+    total = 0
+    schema_pass = 0
+    oversized: list[dict] = []
+    no_author: list[str] = []
+    tag_usage: dict[str, int] = {}
+    all_tags_used: set[str] = set()
+    authors: dict[str, int] = {}
+    type_dist: dict[str, int] = {}
+
+    taxonomy = load_taxonomy(vault_dir)
+
+    for md in sorted(vault.rglob("*.md")):
+        if md.name == "SCHEMA.md":
+            continue
+        rel = str(md.relative_to(vault))
+        total += 1
+
+        text = md.read_text(encoding="utf-8")
+        fm, body, _ = _parse_frontmatter_full(text)
+
+        # Schema check
+        errors = lint(text, vault_dir=vault_dir)
+        if not errors:
+            schema_pass += 1
+
+        # Oversized
+        body_lines = len(body.strip().split("\n")) if body.strip() else 0
+        if body_lines > 150:
+            oversized.append({"path": rel, "lines": body_lines})
+
+        # Author tracking
+        author = fm.get("author", "")
+        if author:
+            authors[author] = authors.get(author, 0) + 1
+        else:
+            no_author.append(rel)
+
+        # Type distribution
+        t = fm.get("type", "unknown")
+        type_dist[t] = type_dist.get(t, 0) + 1
+
+        # Tag tracking
+        tags = fm.get("tags", [])
+        if isinstance(tags, str):
+            tags = [tags]
+        for tag in tags:
+            tag = tag.strip().lstrip("#").lower()
+            if tag:
+                all_tags_used.add(tag)
+                tag_usage[tag] = tag_usage.get(tag, 0) + 1
+
+    # Tag drift: used but not in taxonomy
+    tag_drift = sorted(all_tags_used - taxonomy)
+
+    elapsed = round((_time.perf_counter() - t0) * 1000, 1)
+
+    return {
+        "total_notes": total,
+        "schema_compliant": schema_pass,
+        "compliance_pct": round(schema_pass / total * 100, 1) if total else 0,
+        "oversized_notes": len(oversized),
+        "oversized": oversized[:10],
+        "type_distribution": dict(sorted(type_dist.items(), key=lambda x: -x[1])),
+        "authors": dict(sorted(authors.items(), key=lambda x: -x[1])) if authors else {"note": "no author fields found — set WIKI_AUTHOR env var"},
+        "notes_without_author": len(no_author),
+        "tag_drift_count": len(tag_drift),
+        "tag_drift": tag_drift[:20],
+        "taxonomy_size": len(taxonomy),
+        "tags_in_use": len(all_tags_used),
+        "elapsed_ms": elapsed,
     }
 

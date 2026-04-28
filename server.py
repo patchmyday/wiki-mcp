@@ -22,6 +22,9 @@ from mcp.server.fastmcp import FastMCP
 # Force wiki_index to use our chosen vault before importing
 WIKI_PATH = os.environ.get("WIKI_PATH") or os.environ.get("WIKI_DIR", "/tmp/wiki")
 DB_PATH = os.environ.get("WIKI_DB") or os.environ.get("WIKI_INDEX_DB", "/root/wiki-mcp/wiki.db")
+WIKI_AUTHOR = os.environ.get("WIKI_AUTHOR", "")  # Team: set per user for attribution
+WIKI_TRANSPORT = os.environ.get("WIKI_TRANSPORT", "stdio")  # "stdio" or "http"
+WIKI_PORT = int(os.environ.get("WIKI_PORT", "8787"))
 # wiki_index reads these specific names:
 os.environ["WIKI_DIR"] = WIKI_PATH
 os.environ["WIKI_INDEX_DB"] = DB_PATH
@@ -231,6 +234,7 @@ def write_note(
             sources=sources,
             auto_link=auto_link,
             overwrite=overwrite,
+            author=WIKI_AUTHOR or None,
         )
         # Auto-reindex incrementally
         with _lock:
@@ -294,6 +298,76 @@ def append_section(path: str, section_title: str, content: str) -> dict:
 
 
 @mcp.tool()
+def stubs(limit: int = 20) -> dict:
+    """Find [[wikilinks]] pointing to non-existent notes — knowledge gaps.
+
+    High reference counts = important missing knowledge. Create these notes
+    to fill gaps. Great for team sprint planning: "what do we need to document?"
+
+    Args:
+        limit: max stubs to return (default 20)
+    """
+    with _lock:
+        hits = wiki_index.stubs(_get_conn(), limit=limit)
+    return {"count": len(hits), "stubs": hits}
+
+
+@mcp.tool()
+def recent(days: int = 7, limit: int = 20) -> dict:
+    """Notes modified in the last N days, newest first.
+
+    Use for standup reviews, change tracking, and team activity feeds.
+
+    Args:
+        days: lookback window (default 7)
+        limit: max results (default 20)
+    """
+    with _lock:
+        hits = wiki_index.recent(_get_conn(), days=days, limit=limit)
+    return {"days": days, "count": len(hits), "notes": hits}
+
+
+@mcp.tool()
+def orphans(limit: int = 30) -> dict:
+    """Notes with zero incoming links — potential orphans.
+
+    Orphan notes aren't discoverable via graph traversal. Either link them
+    from related notes or consider merging/removing them.
+
+    Args:
+        limit: max results (default 30)
+    """
+    with _lock:
+        hits = wiki_index.orphans(_get_conn(), limit=limit)
+    return {"count": len(hits), "orphans": hits}
+
+
+@mcp.tool()
+def suggest_split(path: str) -> dict:
+    """Analyze an oversized note (>150 lines) and suggest split points.
+
+    Returns H2 section boundaries with proposed filenames for each split.
+    Preserves the parent note as a hub linking to children.
+
+    Args:
+        path: relative path to note
+    """
+    return wiki_writer.suggest_split(vault_dir=WIKI_PATH, path=path)
+
+
+@mcp.tool()
+def health() -> dict:
+    """Comprehensive vault health report for team dashboards.
+
+    Returns: schema compliance %, oversized notes, type distribution,
+    author coverage, tag drift (used but not in taxonomy), timing.
+    Use for weekly team reviews and quality monitoring.
+    """
+    with _lock:
+        return wiki_writer.health(vault_dir=WIKI_PATH, conn=_get_conn())
+
+
+@mcp.tool()
 def format_note(path: str, dry_run: bool = True) -> dict:
     """Auto-fix a note's frontmatter to pass schema validation.
 
@@ -333,4 +407,8 @@ if __name__ == "__main__":
     # Initial index build
     with _lock:
         wiki_index.reindex(_get_conn(), full=True)
-    mcp.run()  # stdio transport by default
+    if WIKI_TRANSPORT == "http":
+        # Team deployment: HTTP transport for shared wiki server
+        mcp.run(transport="streamable-http", host="0.0.0.0", port=WIKI_PORT)
+    else:
+        mcp.run()  # stdio transport by default

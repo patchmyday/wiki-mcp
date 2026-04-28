@@ -238,6 +238,61 @@ def stats(conn: sqlite3.Connection) -> dict:
             "db_path": str(DB_PATH)}
 
 
+def stubs(conn: sqlite3.Connection, limit: int = 100) -> list[dict]:
+    """Find [[wikilinks]] that point to non-existent notes (knowledge gaps).
+
+    A stub is a link target that doesn't match any note path or stem.
+    High stub counts around a topic = knowledge gap worth filling.
+    """
+    cur = conn.cursor()
+    rows = cur.execute("""
+        SELECT l.dst, COUNT(*) AS refs, GROUP_CONCAT(DISTINCT l.src) AS from_notes
+          FROM links l
+         WHERE l.dst NOT IN (SELECT path FROM notes)
+           AND l.dst NOT IN (SELECT REPLACE(path, '.md', '') FROM notes)
+         GROUP BY l.dst
+         ORDER BY refs DESC
+         LIMIT ?
+    """, (limit,)).fetchall()
+    return [{"target": r[0], "references": r[1],
+             "from": r[2].split(",")[:5] if r[2] else []} for r in rows]
+
+
+def recent(conn: sqlite3.Connection, days: int = 7, limit: int = 20) -> list[dict]:
+    """Notes modified within the last N days, newest first."""
+    import time as _time
+    cutoff = _time.time() - (days * 86400)
+    cur = conn.cursor()
+    rows = cur.execute("""
+        SELECT path, title, mtime, LENGTH(body) AS size
+          FROM notes
+         WHERE mtime >= ?
+         ORDER BY mtime DESC
+         LIMIT ?
+    """, (cutoff, limit)).fetchall()
+    from datetime import datetime
+    return [{"path": r[0], "title": r[1],
+             "modified": datetime.fromtimestamp(r[2]).strftime("%Y-%m-%d %H:%M"),
+             "size": r[3]} for r in rows]
+
+
+def orphans(conn: sqlite3.Connection, limit: int = 50) -> list[dict]:
+    """Notes with zero incoming links — potential orphans needing integration."""
+    cur = conn.cursor()
+    rows = cur.execute("""
+        SELECT n.path, n.title
+          FROM notes n
+         WHERE n.path NOT IN (
+             SELECT DISTINCT l.dst FROM links l
+             UNION
+             SELECT DISTINCT l.dst || '.md' FROM links l
+         )
+         ORDER BY n.path
+         LIMIT ?
+    """, (limit,)).fetchall()
+    return [{"path": r[0], "title": r[1]} for r in rows]
+
+
 if __name__ == "__main__":
     import json
     import sys
