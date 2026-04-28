@@ -8,6 +8,7 @@ markdown vault  ──►  SQLite FTS5 index  ──►  MCP tools  ──►  a
                      (~10ms BM25 search)     (12 tools)
 ```
 
+[![CI](https://github.com/patchmyday/wiki-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/patchmyday/wiki-mcp/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.10+-3776AB.svg)](https://www.python.org)
 [![MCP](https://img.shields.io/badge/MCP-compatible-34d399.svg)](https://modelcontextprotocol.io)

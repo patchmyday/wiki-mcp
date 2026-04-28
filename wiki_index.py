@@ -231,15 +231,16 @@ def list_tags(conn: sqlite3.Connection, limit: int = 200) -> list[dict]:
 def stats(conn: sqlite3.Connection) -> dict:
     cur = conn.cursor()
     n = cur.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
-    l = cur.execute("SELECT COUNT(*) FROM links").fetchone()[0]
+    nlinks = cur.execute("SELECT COUNT(*) FROM links").fetchone()[0]
     t = cur.execute("SELECT COUNT(DISTINCT tag) FROM tags").fetchone()[0]
-    return {"notes": n, "links": l, "tags": t,
+    return {"notes": n, "links": nlinks, "tags": t,
             "db_kb": (DB_PATH.stat().st_size // 1024) if DB_PATH.exists() else 0,
             "db_path": str(DB_PATH)}
 
 
 if __name__ == "__main__":
-    import json, sys
+    import json
+    import sys
     conn = _connect()
     if "--full" in sys.argv:
         print(json.dumps(reindex(conn, full=True), indent=2))

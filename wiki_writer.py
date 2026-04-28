@@ -9,9 +9,7 @@ Ensures every note added/updated by an agent passes:
   • dedupe by title slug (avoid drift from "auth-bypass" + "AuthBypass")
 """
 from __future__ import annotations
-import os
 import re
-import sqlite3
 from datetime import date
 from pathlib import Path
 from typing import Iterable
